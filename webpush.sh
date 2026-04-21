@@ -8,7 +8,7 @@ set -euo pipefail
 VERSION="1.0.0"
 CONFIG_DIR="$HOME/.webpush"
 CONFIG_FILE="$CONFIG_DIR/config"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || python3 -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$0")")" && pwd)"
 
 # ── 颜色 ─────────────────────────────────────────────────────
 RED='\033[0;31m'
@@ -55,7 +55,8 @@ EOF
 # ── 加载配置 ──────────────────────────────────────────────────
 load_config() {
     if [[ ! -f "$CONFIG_FILE" ]]; then
-        err "配置文件不存在，请先运行: webpush --init"
+        printf "${RED}[miss]${NC} ~/.webpush/config 不存在 → 需要提供: COS_BUCKET, COS_REGION, CUSTOM_DOMAIN(可选)\n" >&2
+        err "请运行 webpush --check 查看完整诊断，或提供配置信息"
         exit 1
     fi
     # shellcheck source=/dev/null
@@ -63,11 +64,11 @@ load_config() {
 
     # 验证必要配置
     if [[ -z "${COS_BUCKET:-}" ]]; then
-        err "配置缺少 COS_BUCKET，请检查 $CONFIG_FILE"
+        printf "${RED}[miss]${NC} COS_BUCKET 未设置 → 请在 ~/.webpush/config 中填写\n" >&2
         exit 1
     fi
     if [[ -z "${COS_REGION:-}" ]]; then
-        err "配置缺少 COS_REGION，请检查 $CONFIG_FILE"
+        printf "${RED}[miss]${NC} COS_REGION 未设置 → 请在 ~/.webpush/config 中填写\n" >&2
         exit 1
     fi
 
@@ -82,14 +83,82 @@ load_config() {
 
 # ── 检查依赖 ──────────────────────────────────────────────────
 check_deps() {
+    local has_error=0
     if ! command -v coscmd &>/dev/null; then
-        err "coscmd 未安装。请运行: pip install coscmd"
-        exit 1
+        printf "${RED}[miss]${NC} coscmd 未安装 → 需要运行: pip install coscmd\n" >&2
+        has_error=1
     fi
     if ! command -v python3 &>/dev/null; then
-        err "python3 未找到"
+        printf "${RED}[miss]${NC} python3 未找到 → 需要安装 Python 3\n" >&2
+        has_error=1
+    fi
+    if [[ $has_error -eq 1 ]]; then
         exit 1
     fi
+}
+
+# ── 环境诊断 ──────────────────────────────────────────────────
+do_check() {
+    local has_miss=0
+
+    # 1. coscmd
+    if command -v coscmd &>/dev/null; then
+        printf "${GREEN}[ok]${NC}   coscmd 已安装 ($(coscmd --version 2>/dev/null || echo 'unknown'))\n"
+    else
+        printf "${RED}[miss]${NC} coscmd 未安装 → 需要运行: pip install coscmd\n"
+        has_miss=1
+    fi
+
+    # 2. python3
+    if command -v python3 &>/dev/null; then
+        printf "${GREEN}[ok]${NC}   python3 已安装 ($(python3 --version 2>/dev/null))\n"
+    else
+        printf "${RED}[miss]${NC} python3 未找到 → 需要安装 Python 3\n"
+        has_miss=1
+    fi
+
+    # 3. ~/.cos.conf
+    if [[ -f "$HOME/.cos.conf" ]]; then
+        printf "${GREEN}[ok]${NC}   ~/.cos.conf 已配置\n"
+    else
+        printf "${RED}[miss]${NC} ~/.cos.conf 不存在 → 需要提供: COS_SECRET_ID, COS_SECRET_KEY, COS_BUCKET, COS_REGION\n"
+        has_miss=1
+    fi
+
+    # 4. ~/.webpush/config
+    if [[ -f "$CONFIG_FILE" ]]; then
+        printf "${GREEN}[ok]${NC}   ~/.webpush/config 已配置\n"
+        # shellcheck source=/dev/null
+        source "$CONFIG_FILE"
+        if [[ -n "${COS_BUCKET:-}" ]]; then
+            printf "${GREEN}[ok]${NC}   COS_BUCKET=${COS_BUCKET}\n"
+        else
+            printf "${RED}[miss]${NC} COS_BUCKET 未设置 → 请在 ~/.webpush/config 中填写\n"
+            has_miss=1
+        fi
+        if [[ -n "${COS_REGION:-}" ]]; then
+            printf "${GREEN}[ok]${NC}   COS_REGION=${COS_REGION}\n"
+        else
+            printf "${RED}[miss]${NC} COS_REGION 未设置 → 请在 ~/.webpush/config 中填写\n"
+            has_miss=1
+        fi
+        if [[ -n "${CUSTOM_DOMAIN:-}" ]]; then
+            printf "${GREEN}[ok]${NC}   CUSTOM_DOMAIN=${CUSTOM_DOMAIN}\n"
+        else
+            printf "${YELLOW}[skip]${NC} CUSTOM_DOMAIN 未设置（可选，将使用 COS 默认域名）\n"
+        fi
+    else
+        printf "${RED}[miss]${NC} ~/.webpush/config 不存在 → 需要提供: COS_BUCKET, COS_REGION, CUSTOM_DOMAIN(可选)\n"
+        has_miss=1
+    fi
+
+    echo ""
+    if [[ $has_miss -eq 0 ]]; then
+        ok "环境检查通过，webpush 已就绪"
+    else
+        err "存在缺失项，请补充上述 [miss] 标记的配置"
+    fi
+    return $has_miss
 }
 
 # ── 初始化配置 ────────────────────────────────────────────────
@@ -114,6 +183,95 @@ PROTOCOL=https
 CONF
     ok "配置文件已创建: $CONFIG_FILE"
     info "请编辑该文件填入你的 COS Bucket 信息"
+}
+
+# ── 带提示的上传（检测 coscmd 的 Skip same local file）────────
+upload_with_notice() {
+    local src="$1"
+    local dst="$2"
+    local out
+    if ! out=$(coscmd upload "$src" "$dst" 2>&1); then
+        err "上传失败: $dst"
+        echo "$out" >&2
+        exit 1
+    fi
+    if grep -q "Skip same local file" <<<"$out"; then
+        warn "内容未变化，coscmd 跳过了上传: $dst"
+        warn "如需强制刷新，请先修改文件内容或删除后重传"
+        return 1  # 调用方可据此决定是否跳过 CDN 刷新
+    fi
+    return 0
+}
+
+# ── CDN 刷新（PurgeUrlsCache / PurgePathCache）────────────────
+purge_cdn() {
+    local mode="$1"  # url | path
+    shift
+    # 无自定义域名说明没走 CDN，直接跳过
+    if [[ -z "${CUSTOM_DOMAIN:-}" ]]; then
+        return 0
+    fi
+    if [[ $# -eq 0 ]]; then
+        return 0
+    fi
+
+    # 从 ~/.cos.conf 读取凭据（INI 格式，字段小写）
+    local cos_conf="$HOME/.cos.conf"
+    if [[ ! -f "$cos_conf" ]]; then
+        warn "CDN 刷新跳过：~/.cos.conf 不存在"
+        return 0
+    fi
+    local secret_id secret_key
+    secret_id=$(awk -F'=' '/^[[:space:]]*secret_id[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$cos_conf")
+    secret_key=$(awk -F'=' '/^[[:space:]]*secret_key[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$cos_conf")
+    if [[ -z "$secret_id" || -z "$secret_key" ]]; then
+        warn "CDN 刷新跳过：无法从 ~/.cos.conf 读取 secret_id/secret_key"
+        return 0
+    fi
+
+    info "刷新 CDN 缓存（$mode）: $*"
+
+    if ! python3 - "$mode" "$secret_id" "$secret_key" "$@" <<'PYEOF'
+import sys
+try:
+    from tencentcloud.common import credential
+    from tencentcloud.common.profile.client_profile import ClientProfile
+    from tencentcloud.common.profile.http_profile import HttpProfile
+    from tencentcloud.cdn.v20180606 import cdn_client, models
+except ImportError:
+    sys.stderr.write("缺少 tencentcloud SDK，请运行: pip install tencentcloud-sdk-python-cdn\n")
+    sys.exit(2)
+
+mode, secret_id, secret_key, *targets = sys.argv[1:]
+cred = credential.Credential(secret_id, secret_key)
+profile = ClientProfile()
+profile.httpProfile = HttpProfile()
+profile.httpProfile.endpoint = "cdn.tencentcloudapi.com"
+client = cdn_client.CdnClient(cred, "", profile)
+
+try:
+    if mode == "url":
+        req = models.PurgeUrlsCacheRequest()
+        req.Urls = targets
+        resp = client.PurgeUrlsCache(req)
+    elif mode == "path":
+        req = models.PurgePathCacheRequest()
+        req.Paths = targets
+        req.FlushType = "flush"
+        resp = client.PurgePathCache(req)
+    else:
+        sys.stderr.write(f"未知刷新模式: {mode}\n")
+        sys.exit(1)
+    print(f"  TaskId={resp.TaskId}")
+except Exception as e:
+    sys.stderr.write(f"CDN API 调用失败: {e}\n")
+    sys.exit(1)
+PYEOF
+    then
+        warn "CDN 刷新失败（可到控制台手动刷新：https://console.cloud.tencent.com/cdn/refresh）"
+        return 0
+    fi
+    ok "CDN 缓存刷新已提交（通常 1-5 分钟全网生效）"
 }
 
 # ── 下载远程 projects.json ────────────────────────────────────
@@ -213,10 +371,15 @@ update_index() {
     # 生成索引页
     python3 "$SCRIPT_DIR/generate-index.py" "$META_LOCAL" "$index_html" "$BASE_URL"
 
-    # 上传 projects.json 和 index.html
+    # 上传 projects.json 和 index.html（元数据不必提示 Skip）
     coscmd upload "$META_LOCAL" "/_meta/projects.json" >/dev/null 2>&1
     coscmd upload "$index_html" "/index.html" >/dev/null 2>&1
     ok "索引页已更新: ${BASE_URL}/"
+}
+
+# ── 刷新索引页 CDN 缓存（发布后索引必然变化）─────────────────
+purge_index_cdn() {
+    purge_cdn url "${BASE_URL}/" "${BASE_URL}/index.html"
 }
 
 # ── 提取 HTML <title> ─────────────────────────────────────────
@@ -259,7 +422,8 @@ do_upload() {
 
         local cos_path="/${project}/${filename}"
         info "上传文件: ${source} -> ${cos_path}"
-        coscmd upload "$source" "$cos_path" >/dev/null 2>&1
+        local uploaded_new=1
+        upload_with_notice "$source" "$cos_path" || uploaded_new=0
 
         local title
         title=$(extract_title "$source")
@@ -271,12 +435,28 @@ print(json.dumps([{'name': '$filename', 'title': $(python3 -c "import json; prin
 ")
 
         ok "已发布: ${BASE_URL}/${project}/${filename}"
+        UPLOADED_URLS=("${BASE_URL}/${project}/${filename}")
+        UPLOAD_MODE="url"
+        UPLOAD_HAS_NEW=$uploaded_new
 
     elif [[ -d "$source" ]]; then
         # ─ 目录模式 ─
         local cos_path="/${project}/"
         info "上传目录: ${source} -> ${cos_path}"
-        coscmd upload -r "${source%/}/" "$cos_path" >/dev/null 2>&1
+        local dir_out
+        if ! dir_out=$(coscmd upload -r "${source%/}/" "$cos_path" 2>&1); then
+            err "目录上传失败"
+            echo "$dir_out" >&2
+            exit 1
+        fi
+        if grep -q "Skip same local file" <<<"$dir_out"; then
+            local skip_count
+            skip_count=$(grep -c "Skip same local file" <<<"$dir_out")
+            warn "有 ${skip_count} 个文件内容未变化被 coscmd 跳过"
+        fi
+        UPLOADED_URLS=("${BASE_URL}/${project}/")
+        UPLOAD_MODE="path"
+        UPLOAD_HAS_NEW=1  # 目录模式保守起见总是刷新
 
         # 扫描目录中的 HTML 文件，构建页面列表
         pages_json=$(python3 - "$source" "$today" <<'PYEOF'
@@ -318,6 +498,14 @@ PYEOF
     # 更新元数据和索引
     update_meta "$project" "$desc" "$pages_json"
     update_index
+
+    # 刷新 CDN 缓存
+    # - 如果文件内容有变化则刷发布路径本身
+    # - 索引页每次都变，固定刷新
+    if [[ "${UPLOAD_HAS_NEW:-1}" == "1" ]] && [[ ${#UPLOADED_URLS[@]} -gt 0 ]]; then
+        purge_cdn "$UPLOAD_MODE" "${UPLOADED_URLS[@]}"
+    fi
+    purge_index_cdn
 }
 
 # ── 列出项目 ──────────────────────────────────────────────────
@@ -368,6 +556,10 @@ do_delete() {
     remove_from_meta "$project"
     update_index
 
+    # 刷新 CDN，否则删除后 CDN 仍会返回缓存里的旧文件
+    purge_cdn path "${BASE_URL}/${project}/"
+    purge_index_cdn
+
     ok "项目 '$project' 已删除"
 }
 
@@ -388,6 +580,7 @@ main() {
         case "$1" in
             -h|--help)    usage; exit 0 ;;
             -v|--version) echo "webpush $VERSION"; exit 0 ;;
+            --check)      action="check"; shift ;;
             --init)       action="init"; shift ;;
             --list)       action="list"; shift ;;
             --delete)     action="delete"; project="${2:-}"; shift; shift ;;
@@ -408,6 +601,7 @@ main() {
     done
 
     case "$action" in
+        check)  do_check ;;
         init)   do_init ;;
         list)   do_list ;;
         delete)
